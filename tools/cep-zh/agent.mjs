@@ -1,4 +1,4 @@
-﻿// cep-zh agent: discover CEP panels, inject runtime, collect words, honor control.json.
+// cep-zh agent: discover CEP panels, inject runtime, collect words, honor control.json.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +24,7 @@ const USER_EXT_DIR = path.join(USER_DICT_DIR, 'extensions');
 const CONTROL_PATH = path.join(USER_ROOT, 'control.json');
 const STATE_PATH = path.join(USER_ROOT, 'state.json');
 const BASELINE_PATH = path.join(USER_ROOT, 'debug-baseline.json');
+const AGENT_LOCK_PATH = path.join(USER_ROOT, 'agent', 'agent.pid');
 const CLI_PATH = path.join(TOOL_DIR, 'cli.mjs');
 // "Immediate" profile: a hint is captured 300 ms after detection.
 const AUTO_CAPTURE_DEBOUNCE_MS = 300;
@@ -80,6 +81,52 @@ const { values: args } = parseArgs({
 
 const log = (...a) => console.log(new Date().toLocaleTimeString(), ...a);
 const vlog = (...a) => { if (args.verbose) log(...a); };
+
+/**
+ * Only one Agent may run per machine: every Adobe host starts its own hidden
+ * panel, and each Agent discovers all CEP panels, so duplicates would fight
+ * over the same sessions and rewrite state.json with alternating tokens.
+ */
+function processAlive(pid) {
+  if (!pid) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function acquireAgentLock() {
+  try { fs.mkdirSync(path.dirname(AGENT_LOCK_PATH), { recursive: true }); } catch {}
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(AGENT_LOCK_PATH, 'wx');
+      fs.writeSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      return { ok: true };
+    } catch (err) {
+      if (err.code !== 'EEXIST') return { ok: true };
+      let owner = 0;
+      try { owner = Number.parseInt(fs.readFileSync(AGENT_LOCK_PATH, 'utf8').trim(), 10) || 0; } catch {}
+      if (owner && owner !== process.pid && processAlive(owner)) return { ok: false, owner };
+      try { fs.writeFileSync(AGENT_LOCK_PATH, String(process.pid)); } catch {}
+      return { ok: true };
+    }
+  }
+  return { ok: true };
+}
+
+function releaseAgentLock() {
+  try {
+    const owner = Number.parseInt(fs.readFileSync(AGENT_LOCK_PATH, 'utf8').trim(), 10) || 0;
+    if (owner === process.pid) fs.unlinkSync(AGENT_LOCK_PATH);
+  } catch {}
+}
+
+process.on('exit', releaseAgentLock);
+process.on('SIGTERM', () => process.exit(0));
 
 let lastAutoCapture = null;
 let autoLogWrites = 0;
@@ -2097,6 +2144,11 @@ function watchDictionaries() {
 }
 
 async function main() {
+  const lock = acquireAgentLock();
+  if (!lock.ok) {
+    log(`another CEP-ZH agent is already running (pid=${lock.owner}); exiting`);
+    process.exit(42);
+  }
   ensureUserDirs();
   log(`cep-zh agent | ${scan.bundles.length} bundles | ${scan.byExtId.size} extension ids | control=${CONTROL_PATH}`);
   if (args['host-pid']) log(`host-pid=${args['host-pid']}${args['host-id'] ? ' host-id=' + args['host-id'] : ''}`);

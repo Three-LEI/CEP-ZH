@@ -87,6 +87,7 @@
     importOverwrite: false,
     translationRunning: false,
     lastTranslationSeen: '',
+    translationSeen: {},
     trOverlayFlash: null,
     apiTesting: false,
     apiTestToken: '',
@@ -1565,8 +1566,12 @@
       $('agentStatus').textContent = 'AGENT / OFFLINE';
       $('lastCollect').textContent = '';
     }
-    if (tr && !tr.running && tr.token && tr.token !== S.lastTranslationSeen) {
-      S.lastTranslationSeen = tr.token;
+    if (tr && !tr.running && tr.token && !S.translationSeen[tr.token]) {
+      S.translationSeen[tr.token] = true;
+      var seenTokens = Object.keys(S.translationSeen);
+      if (seenTokens.length > 20) {
+        for (var si = 0; si < seenTokens.length - 20; si++) delete S.translationSeen[seenTokens[si]];
+      }
       S.translationRunning = false;
       S.trOverlayFlash = tr.error
         ? { status: 'error', error: tr.error, bundleId: tr.bundleId, until: Date.now() + 7000 }

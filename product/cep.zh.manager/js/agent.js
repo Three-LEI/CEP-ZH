@@ -1,4 +1,4 @@
-/* CEP-ZH hidden agent bootstrap.
+﻿/* CEP-ZH hidden agent bootstrap.
  *
  * Runs in CEP's Node-enabled hidden panel. It does not implement injection by
  * itself; it starts the cep-zh Agent (external Node prototype) with the host
@@ -33,6 +33,7 @@
   var logPath = dir + '\\agent.log';
   var statePath = base + '\\state.json';
   var restartTokenPath = dir + '\\restart.token';
+  var lockPath = dir + '\\agent.pid';
 
   function log(msg) {
     try { fs.appendFileSync(logPath, new Date().toISOString() + ' ' + msg + '\r\n'); } catch (e) {}
@@ -71,6 +72,25 @@
   var RESTART_WINDOW_MS = 10 * 60 * 1000;
   var RESTART_DELAYS = [1000, 2000, 5000, 10000, 20000];
 
+  function pidAlive(pid) {
+    if (!pid || typeof process === 'undefined' || !process.kill) return false;
+    try { process.kill(pid, 0); return true; } catch (e) { return Boolean(e && e.code === 'EPERM'); }
+  }
+
+  function externalAgentPid() {
+    var pid = 0;
+    try { pid = parseInt(fs.readFileSync(lockPath, 'utf8'), 10) || 0; } catch (e) { return 0; }
+    if (!pid) return 0;
+    if (child && child.pid === pid) return 0;
+    return pidAlive(pid) ? pid : 0;
+  }
+
+  function markExternal(pid) {
+    gaveUp = false;
+    restarts = [];
+    writeStatus(Object.assign(baseStatus(), { state: 'external', agentPid: pid }));
+  }
+
   function baseStatus() {
     return {
       hostPid: hostPid, node: node, script: script,
@@ -101,6 +121,12 @@
   function spawnAgent(reason) {
     restartTimer = null;
     if (child && child.exitCode === null) return;
+    var ext = externalAgentPid();
+    if (ext) {
+      log('another agent already runs (pid=' + ext + ')');
+      markExternal(ext);
+      return;
+    }
     var spawned;
     try {
       spawned = cp.spawn(node, args, { windowsHide: true, stdio: 'ignore', detached: false });
@@ -116,6 +142,10 @@
     log('spawned child=' + child.pid + ' host=' + hostPid + ' node=' + node);
     child.on('exit', function (code, signal) {
       log('child exited code=' + code + ' signal=' + signal);
+      if (code === 42) {
+        markExternal(0);
+        return;
+      }
       scheduleRestart('exit');
     });
     child.on('error', function (err) {
@@ -149,7 +179,16 @@
         return;
       }
     } catch (e) {}
-    if (!child || child.exitCode !== null) return;
+    if (!child || child.exitCode !== null) {
+      if (child && child.exitCode === 42) return;
+      var ext = externalAgentPid();
+      if (ext) {
+        markExternal(ext);
+        return;
+      }
+      if (!restartTimer && !gaveUp) spawnAgent('takeover');
+      return;
+    }
     // Watchdog: the Agent rewrites state.json every tick, so a stale file means
     // the process is hung even though it still exists.
     var stale = false;
