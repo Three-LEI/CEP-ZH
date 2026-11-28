@@ -1,4 +1,4 @@
-#include "installer.h"
+﻿#include "installer.h"
 #include "util.h"
 #include "resource.h"
 
@@ -644,7 +644,7 @@ void ApplyPreview()
     g_model.step1 = L"下载 CEP 汉化文件";
     g_model.step2 = L"等待";
     g_model.log.push_back(L"Node.js: C:\\Program Files\\nodejs\\node.exe");
-    g_model.log.push_back(L"下载源：gh-proxy.com / GitHub 直连回退");
+    g_model.log.push_back(L"下载源：多镜像自动选择，速度过慢自动切换");
 }
 
 void OpenPath(const std::wstring& path)

@@ -1,4 +1,4 @@
-#include "installer.h"
+﻿#include "installer.h"
 
 #include "util.h"
 
@@ -49,15 +49,8 @@ const wchar_t* kNodeLabels[] = { L"npmmirror", L"清华镜像", L"阿里云镜�
 constexpr wchar_t kNodeVersion[] = L"22.14.0";
 constexpr wchar_t kNodeSha256[] = L"55b639295920b219bb2acbcfa00f90393a2789095b7323f79475c9f34795f217";
 constexpr wchar_t kHosts[] = L"AEFT,PHXS,PPRO,ILST,IDSN,FLPR,AUDT,DRWV";
-const wchar_t* kRepoUrls[] = {
-    L"https://ghfast.top/https://github.com/Three-LEI/CEP-ZH/releases/download/v0.9.3/CEP-ZH-runtime-v0.9.3.zip",
-    L"https://gh-proxy.com/https://github.com/Three-LEI/CEP-ZH/releases/download/v0.9.3/CEP-ZH-runtime-v0.9.3.zip",
-    L"https://ghproxy.net/https://github.com/Three-LEI/CEP-ZH/releases/download/v0.9.3/CEP-ZH-runtime-v0.9.3.zip",
-    L"https://ghproxy.imciel.com/https://github.com/Three-LEI/CEP-ZH/releases/download/v0.9.3/CEP-ZH-runtime-v0.9.3.zip",
-    L"https://github.com/Three-LEI/CEP-ZH/releases/download/v0.9.3/CEP-ZH-runtime-v0.9.3.zip",
-};
 const wchar_t* kRepoLabels[] = {
-    L"ghfast.top", L"gh-proxy.com", L"ghproxy.net", L"ghproxy.imciel.com", L"GitHub 直连",
+    L"ghproxy.imciel.com", L"gh-proxy.com", L"ghfast.top", L"GitHub 直连", L"ghproxy.net",
 };
 constexpr wchar_t kSourceSha256[] = L"2726837c61eb184c5002d76b7e9835d9c400b0d17eb602e7fe368d6c51256d5a";
 constexpr wchar_t kManifestPublicKey[] =
@@ -150,7 +143,8 @@ bool Sha256File(const std::wstring& path, std::wstring& hex, std::wstring& error
 }
 
 bool HttpDownload(const std::wstring& url, const std::wstring& outPath,
-    const std::function<void(uint64_t, uint64_t)>& progress, std::wstring& error)
+    const std::function<void(uint64_t, uint64_t)>& progress, std::wstring& error,
+    bool allowSlow = false)
 {
     std::wstring host;
     std::wstring path;
@@ -221,6 +215,7 @@ bool HttpDownload(const std::wstring& url, const std::wstring& outPath,
     }
 
     uint64_t done = 0;
+    const auto startedAt = std::chrono::steady_clock::now();
     bool success = true;
     for (;;) {
         if (total && done >= total) break;
@@ -237,6 +232,21 @@ bool HttpDownload(const std::wstring& url, const std::wstring& outPath,
         }
         done += read;
         if (progress) progress(done, total);
+        // A source that trickles below ~32 KB/s never trips the WinHTTP receive
+        // timeout. Cut it after six seconds so the caller can try the next mirror.
+        if (!allowSlow && total > 1024 * 1024) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - startedAt).count();
+            if (elapsed > 8000 && done > 256 * 1024) {
+                const double kbps = done / 1024.0 / (static_cast<double>(elapsed) / 1000.0);
+                if (kbps < 32) {
+                    success = false;
+                    error = L"下载速度过慢（" + std::to_wstring(static_cast<int>(kbps)) +
+                        L" KB/s），已切换下载源";
+                    break;
+                }
+            }
+        }
     }
     CloseHandle(file);
 
@@ -357,8 +367,10 @@ bool FetchLatestReleaseInfo(ReleaseInfo& info, std::wstring& error)
     DeleteFileW(signature.c_str());
     const wchar_t* manifestSources[] = {
         L"https://github.com/Three-LEI/CEP-ZH/releases/latest/download/CEP-ZH-manifest.json",
+        L"https://ghproxy.imciel.com/https://github.com/Three-LEI/CEP-ZH/releases/latest/download/CEP-ZH-manifest.json",
         L"https://ghfast.top/https://github.com/Three-LEI/CEP-ZH/releases/latest/download/CEP-ZH-manifest.json",
         L"https://gh-proxy.com/https://github.com/Three-LEI/CEP-ZH/releases/latest/download/CEP-ZH-manifest.json",
+        L"https://ghproxy.net/https://github.com/Three-LEI/CEP-ZH/releases/latest/download/CEP-ZH-manifest.json",
     };
     bool manifestReady = false;
     for (const wchar_t* source : manifestSources) {
@@ -828,19 +840,30 @@ bool RunInstaller(const UiPublish& publish)
 
         const std::wstring nodeZip = JoinPath(tempRoot, L"node.zip");
         std::wstring downloadError;
+        std::wstring nodeSource;
+        auto nodeSourceStart = std::chrono::steady_clock::now();
+        uint64_t nodeLastUiAt = 0;
         auto nodeProgress = [&](uint64_t got, uint64_t total) {
-            const int p = total ? static_cast<int>((got * 30) / total) : 0;
-            if (p == progress) return;
-            progress = p;
-            status = L"下载 Node.js 运行时  " + FormatBytes(got) +
-                     (total ? L" / " + FormatBytes(total) : L"");
+            const auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - nodeSourceStart).count());
+            if (nowMs - nodeLastUiAt < 500 && (!total || got < total)) return;
+            nodeLastUiAt = nowMs;
+            progress = total ? static_cast<int>((got * 30) / total) : 0;
+            const int kbps = nowMs > 300 ? static_cast<int>(got / 1024.0 / (nowMs / 1000.0)) : 0;
+            status = L"下载 Node.js · " + nodeSource + L"  " + FormatBytes(got) +
+                     (total ? L" / " + FormatBytes(total) : L"") +
+                     (kbps > 0 ? L" · " + std::to_wstring(kbps) + L" KB/s" : L"");
             apply();
         };
         bool nodeDownloaded = false;
         for (size_t i = 0; i < std::size(kNodeUrls); ++i) {
-            status = std::wstring(L"下载 Node.js · ") + kNodeLabels[i];
+            nodeSource = kNodeLabels[i];
+            nodeSourceStart = std::chrono::steady_clock::now();
+            nodeLastUiAt = 0;
+            status = std::wstring(L"连接 Node.js 源 · ") + nodeSource + L"…";
             apply();
-            if (HttpDownload(kNodeUrls[i], nodeZip, nodeProgress, downloadError)) {
+            const bool lastNodeSource = (i + 1 == std::size(kNodeUrls));
+            if (HttpDownload(kNodeUrls[i], nodeZip, nodeProgress, downloadError, lastNodeSource)) {
                 std::wstring actualHash;
                 std::wstring hashError;
                 if (Sha256File(nodeZip, actualHash, hashError)
@@ -889,30 +912,41 @@ bool RunInstaller(const UiPublish& publish)
 
     const std::wstring repoZip = JoinPath(tempRoot, L"repo.zip");
     std::wstring downloadError;
+    std::wstring currentSource;
+    auto sourceStart = std::chrono::steady_clock::now();
+    uint64_t lastUiAt = 0;
     auto repoProgress = [&](uint64_t got, uint64_t total) {
-        const int p = 30 + (total ? static_cast<int>((got * 35) / total) : 0);
-        if (p == progress) return;
-        progress = p;
-        status = L"下载 CEP-ZH  " + FormatBytes(got) +
-                 (total ? L" / " + FormatBytes(total) : L"");
+        const auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - sourceStart).count());
+        if (nowMs - lastUiAt < 500 && (!total || got < total)) return;
+        lastUiAt = nowMs;
+        progress = 30 + (total ? static_cast<int>((got * 35) / total) : 0);
+        const int kbps = nowMs > 300 ? static_cast<int>(got / 1024.0 / (nowMs / 1000.0)) : 0;
+        status = L"下载 CEP-ZH · " + currentSource + L"  " + FormatBytes(got) +
+                 (total ? L" / " + FormatBytes(total) : L"") +
+                 (kbps > 0 ? L" · " + std::to_wstring(kbps) + L" KB/s" : L"");
         apply();
     };
     const wchar_t* repoPrefixes[] = {
-        L"https://ghfast.top/https://github.com/Three-LEI/CEP-ZH/releases/download/",
-        L"https://gh-proxy.com/https://github.com/Three-LEI/CEP-ZH/releases/download/",
-        L"https://ghproxy.net/https://github.com/Three-LEI/CEP-ZH/releases/download/",
         L"https://ghproxy.imciel.com/https://github.com/Three-LEI/CEP-ZH/releases/download/",
+        L"https://gh-proxy.com/https://github.com/Three-LEI/CEP-ZH/releases/download/",
+        L"https://ghfast.top/https://github.com/Three-LEI/CEP-ZH/releases/download/",
         L"https://github.com/Three-LEI/CEP-ZH/releases/download/",
+        L"https://ghproxy.net/https://github.com/Three-LEI/CEP-ZH/releases/download/",
     };
     bool downloaded = false;
     for (size_t i = 0; i < std::size(repoPrefixes); ++i) {
         const std::wstring url = std::wstring(repoPrefixes[i]) + releaseTag +
             L"/CEP-ZH-runtime-" + releaseTag + L".zip";
-        status = std::wstring(L"下载 CEP-ZH · ") + kRepoLabels[i];
+        currentSource = kRepoLabels[i];
+        sourceStart = std::chrono::steady_clock::now();
+        lastUiAt = 0;
+        status = std::wstring(L"连接 ") + currentSource + L"…";
         log(status);
         apply();
         downloadError.clear();
-        if (!HttpDownload(url, repoZip, repoProgress, downloadError)) {
+        const bool lastSource = (i + 1 == std::size(repoPrefixes));
+        if (!HttpDownload(url, repoZip, repoProgress, downloadError, lastSource)) {
             log(L"下载源失败：" + downloadError);
             DeleteFileW(repoZip.c_str());
             continue;
