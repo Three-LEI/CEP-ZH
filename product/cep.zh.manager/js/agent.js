@@ -1,4 +1,4 @@
-﻿/* CEP-ZH hidden agent bootstrap.
+/* CEP-ZH hidden agent bootstrap.
  *
  * Runs in CEP's Node-enabled hidden panel. It does not implement injection by
  * itself; it starts the cep-zh Agent (external Node prototype) with the host
@@ -69,6 +69,7 @@
   var gaveUp = false;
   var startedAt = Date.now();
   var WATCHDOG_STALE_MS = 90000;
+  var lastExternalKillAt = 0;
   var RESTART_WINDOW_MS = 10 * 60 * 1000;
   var RESTART_DELAYS = [1000, 2000, 5000, 10000, 20000];
 
@@ -83,6 +84,28 @@
     if (!pid) return 0;
     if (child && child.pid === pid) return 0;
     return pidAlive(pid) ? pid : 0;
+  }
+
+  // A panel whose host does not own the agent still watches the shared heartbeat:
+  // if the owner panel disappeared and its agent hung, it is safe to end that
+  // process so another panel can take over.
+  function maybeReclaimHungAgent(pid) {
+    var now = Date.now();
+    if (now - lastExternalKillAt < 30000) return;
+    if (typeof process === 'undefined' || !process.kill) return;
+    var mtime = 0;
+    try {
+      var st = fs.statSync(statePath);
+      mtime = st.mtimeMs || (st.mtime && st.mtime.getTime()) || 0;
+    } catch (e) {
+      // No state file yet: the agent may still be starting, leave it alone.
+      return;
+    }
+    if (!mtime || now - mtime < WATCHDOG_STALE_MS) return;
+    lastExternalKillAt = now;
+    log('external agent pid=' + pid + ' has no heartbeat, terminating it');
+    writeStatus(Object.assign(baseStatus(), { state: 'reclaiming', agentPid: pid }));
+    try { process.kill(pid, 'SIGTERM'); } catch (e) { log('terminate external failed: ' + e); }
   }
 
   function markExternal(pid) {
@@ -184,6 +207,7 @@
       var ext = externalAgentPid();
       if (ext) {
         markExternal(ext);
+        maybeReclaimHungAgent(ext);
         return;
       }
       if (!restartTimer && !gaveUp) spawnAgent('takeover');
