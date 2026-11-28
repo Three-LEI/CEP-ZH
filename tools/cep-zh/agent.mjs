@@ -1,4 +1,4 @@
-// cep-zh agent: discover CEP panels, inject runtime, collect words, honor control.json.
+﻿// cep-zh agent: discover CEP panels, inject runtime, collect words, honor control.json.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -532,6 +532,11 @@ function translationCandidates(keys, skipMap) {
     const todo = [];
     let inferred = 0;
     const skip = skipMap ? skipMap.get(key) : null;
+    // Words the API already echoed unchanged are persisted in the dictionary;
+    // auto mode must respect them across restarts and dictionary reloads.
+    const persistedSkip = skipMap
+      ? new Set(Array.isArray(user.unchanged) ? user.unchanged.map(String) : [])
+      : null;
     const candidates = new Set([...Object.keys(user.strings), ...Object.keys(existing)]);
     for (const s of candidates) {
       if (user.strings[s] || existing[s]) { skipped++; continue; }
@@ -545,6 +550,7 @@ function translationCandidates(keys, skipMap) {
         }
         continue;
       }
+      if (persistedSkip && persistedSkip.has(s)) { skipped++; continue; }
       if (skip && skip.has(s)) { skipped++; continue; }
       todo.push(s);
       all.add(s);
@@ -875,7 +881,7 @@ function maintainDictionary(key) {
     // Keep labels that a translated sibling can still fill.
     if (inferNumericSibling(word, [user.strings])) continue;
     delete user.strings[word];
-    unchanged.delete(word);
+    // Keep the marker so a later re-capture does not retry this word.
     removedEmpty++;
   }
   const groups = new Map();
@@ -896,11 +902,10 @@ function maintainDictionary(key) {
     for (const w of list) {
       if (w === keep) continue;
       delete user.strings[w];
-      unchanged.delete(w);
       removedDup++;
     }
   }
-  const nextUnchanged = [...unchanged].filter((w) => Object.prototype.hasOwnProperty.call(user.strings, w) && !user.strings[w]);
+  const nextUnchanged = [...unchanged];
   const prevListLen = Array.isArray(user.unchanged) ? user.unchanged.length : 0;
   const listChanged = nextUnchanged.length !== prevListLen;
   if (nextUnchanged.length) user.unchanged = nextUnchanged.slice(-1000);
@@ -1176,6 +1181,9 @@ function mergeWordsIntoDict(key, extracted, diag) {
   if (!dict.strings) dict.strings = {};
   if (!Array.isArray(dict.patterns)) dict.patterns = [];
   const covered = existingTranslationSet(key);
+  // Words the API already echoed unchanged are intentionally left untranslated;
+  // they must not re-queue a translation task on every capture.
+  const rememberedUntranslated = new Set(Array.isArray(dict.unchanged) ? dict.unchanged.map(String) : []);
   let added = 0;
   const words = new Set([
     ...(extracted.text || []).map((x) => x[0]),
@@ -1194,7 +1202,7 @@ function mergeWordsIntoDict(key, extracted, diag) {
       d.skippedAlreadyListed++;
       // Known word without a translation (captured earlier, never translated):
       // it still needs a translation pass even though nothing was "added".
-      if (!dict.strings[word]) d.pendingUntranslated++;
+      if (!dict.strings[word] && !rememberedUntranslated.has(word)) d.pendingUntranslated++;
       continue;
     }
     dict.strings[word] = '';

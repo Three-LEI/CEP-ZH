@@ -1,4 +1,4 @@
-/* ZyYu-CEP通用汉化管理 - modern editor prototype (no build step). */
+﻿/* ZyYu-CEP通用汉化管理 - modern editor prototype (no build step). */
 (function () {
   'use strict';
 
@@ -215,7 +215,10 @@
       // the runtime uses the same precedence.
       var tr = uv ? uv : (bv || cv || '');
       var status = uv ? 'plugin' : (bv ? 'builtin' : (cv ? 'common' : 'untranslated'));
-      out.push({ orig: orig, tr: tr, uv: uv, bv: bv, cv: cv, status: status });
+      // The Agent remembers words the API echoed unchanged; show them as
+      // intentionally untranslated instead of a pending translation.
+      var ignored = !uv && Array.isArray(p.user.unchanged) && p.user.unchanged.indexOf(orig) >= 0;
+      out.push({ orig: orig, tr: tr, uv: uv, bv: bv, cv: cv, status: status, ignored: ignored });
     });
     out.sort(function (a, b) {
       var au = a.status === 'untranslated' ? 0 : 1;
@@ -867,12 +870,12 @@
     var slice = list.slice((page - 1) * S.pageSize, page * S.pageSize);
     var html = '';
     slice.forEach(function (e) {
-      var badge = statusLabel(e.status);
-      var cls = statusClass(e.status);
+      var badge = e.ignored ? '不译' : statusLabel(e.status);
+      var cls = e.ignored ? 'ignored' : statusClass(e.status);
       html += '<tr data-orig="' + esc(e.orig) + '">' +
         '<td><div class="orig">' + esc(e.orig) + '</div></td>' +
-        '<td><input class="tr-input" data-orig="' + esc(e.orig) + '" value="' + esc(e.tr) + '" placeholder="未翻译" /></td>' +
-        '<td><span class="badge ' + cls + '">' + badge + '</span></td>' +
+        '<td><input class="tr-input" data-orig="' + esc(e.orig) + '" value="' + esc(e.tr) + '" placeholder="' + (e.ignored ? '不译（接口原样返回）' : '未翻译') + '" /></td>' +
+        '<td><span class="badge ' + cls + '"' + (e.ignored ? ' title="接口原样返回，自动翻译已跳过"' : '') + '>' + badge + '</span></td>' +
         '<td><button class="row-del" data-del="' + esc(e.orig) + '" title="删除该词条">×</button></td></tr>';
     });
     $('pluginRows').innerHTML = html;
@@ -915,7 +918,7 @@
     slice.forEach(function (e) {
       html += '<tr data-orig="' + esc(e.orig) + '">' +
         '<td><div class="orig">' + esc(e.orig) + '</div></td>' +
-        '<td><input class="tr-input" data-orig="' + esc(e.orig) + '" value="' + esc(e.tr) + '" placeholder="未翻译" /></td>' +
+        '<td><input class="tr-input" data-orig="' + esc(e.orig) + '" value="' + esc(e.tr) + '" placeholder="' + (e.ignored ? '不译（接口原样返回）' : '未翻译') + '" /></td>' +
         '<td><span class="badge ' + (e.tr ? 'plugin' : 'untranslated') + '">' + (e.tr ? '已翻译' : '未翻译') + '</span></td>' +
         '<td><button class="row-del" data-del="' + esc(e.orig) + '" title="删除">×</button></td></tr>';
     });
@@ -977,6 +980,9 @@
       if (!key) return;
       var p = loadPlugin(key);
       delete p.user.strings[orig];
+      if (Array.isArray(p.user.unchanged)) {
+        p.user.unchanged = p.user.unchanged.filter(function (w) { return w !== orig; });
+      }
       if (writeJson(EXT + '/' + key + '.json', p.user)) { toast('已删除词条'); renderPlugin(); renderPlugins(); }
     } else {
       var file = DICT + '/global.json';
@@ -995,6 +1001,7 @@
     var strings = {};
     entries.forEach(function (e) { strings[e.orig] = ''; });
     p.user.strings = strings;
+    delete p.user.unchanged;
     p.user.cleared = true;
     if (writeJson(EXT + '/' + S.key + '.json', p.user)) {
       S.sig = '';
@@ -1016,6 +1023,7 @@
     p.user.name = p.user.name || name;
     p.user.strings = {};
     p.user.patterns = [];
+    delete p.user.unchanged;
     p.user.cleared = true;
     if (writeJson(EXT + '/' + S.key + '.json', p.user)) {
       S.sig = '';

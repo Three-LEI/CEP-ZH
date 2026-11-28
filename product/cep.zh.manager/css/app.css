@@ -720,6 +720,7 @@ tbody td { padding: 4px 9px; vertical-align: middle; }
 .badge.plugin { color: var(--ok); }
 .badge.common { color: var(--warn); }
 .badge.untranslated { color: var(--bad); }
+.badge.ignored { color: var(--faint); }
 .row-del {
   border: 0;
   background: transparent;
