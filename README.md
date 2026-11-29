@@ -57,9 +57,16 @@ CEP 面板本质上是运行在 Adobe 宿主中的 Chromium 页面。项目不�
 
 ## 安装
 
-1. 下载最新版安装器：
+1. 下载最新版安装器（链接固定，始终指向最新正式版）：
 
-   [下载 CepZhInstaller.exe](https://github.com/Three-LEI/CEP-ZH/releases/latest)
+   [直接下载 CepZhInstaller.exe（国内可用）](https://v4.gh-proxy.org/https://github.com/Three-LEI/CEP-ZH/releases/latest/download/CepZhInstaller.exe)
+
+   备用线路：
+   [gh-proxy.com](https://gh-proxy.com/https://github.com/Three-LEI/CEP-ZH/releases/latest/download/CepZhInstaller.exe) ·
+   [ghfast.top](https://ghfast.top/https://github.com/Three-LEI/CEP-ZH/releases/latest/download/CepZhInstaller.exe) ·
+   [GitHub 原链](https://github.com/Three-LEI/CEP-ZH/releases/latest/download/CepZhInstaller.exe)
+
+   链接里的 `latest` 会自动跟随最新正式版，不需要改版本号；如果某个代理打不开，换一条即可。
 
 2. 以管理员身份运行，按提示安装管理器、Agent 和自带的 Node.js 22 运行时。
 3. 安装完成后重启 Adobe 应用。
