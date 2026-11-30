@@ -4,7 +4,7 @@
 #include <functional>
 #include <string>
 
-constexpr wchar_t kCepZhVersion[] = L"0.9.5";
+constexpr wchar_t kCepZhVersion[] = L"0.9.6";
 
 struct UiModel
 {
