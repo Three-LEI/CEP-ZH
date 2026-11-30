@@ -1115,3 +1115,149 @@ html.legacy-flex-gap .top-actions > .switch > .switch-text { margin-left: 10px; 
     .auto-switches { grid-template-columns: max-content; }
   }
 }
+
+/* ---------------- plugin filter / skip rules ---------------- */
+.filter-card { padding: 0; overflow: hidden; }
+.filter-status {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.82rem;
+}
+.filter-list-head {
+  display: flex;
+  align-items: center;
+  padding: 8px 16px;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.08em;
+  border-bottom: 1px solid var(--line);
+}
+.filter-list-head span:nth-child(1) { flex: 1 1 auto; }
+.filter-list-head span:nth-child(2) { flex: 0 0 140px; }
+.filter-list-head span:nth-child(3) { flex: 0 0 300px; }
+.filter-list-head span:nth-child(4) { flex: 0 0 0; }
+.filter-list { max-height: calc(100vh - 330px); overflow: auto; }
+.filter-row {
+  display: flex;
+  align-items: center;
+  padding: 9px 16px;
+  border-top: 1px solid var(--line);
+  cursor: pointer;
+}
+.filter-row:first-child { border-top: 0; }
+.filter-row:hover { background: var(--hover); }
+.filter-row.locked { opacity: 0.78; }
+.filter-check { flex: 0 0 30px; }
+.filter-check input { width: 14px; height: 14px; }
+.filter-name { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.filter-name b {
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.filter-name small {
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.filter-hosts {
+  flex: 0 0 140px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.filter-state { flex: 0 0 300px; display: flex; flex-wrap: wrap; align-items: center; }
+.filter-badge {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 7px;
+  border: 1px solid var(--line-2);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+}
+.filter-badge.on { color: var(--ok); border-color: var(--ok); }
+.filter-badge.skipped { color: var(--warn); border-color: var(--warn); }
+.filter-badge.locked { color: var(--bad); border-color: var(--bad); }
+.filter-live {
+  margin-right: 6px;
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+}
+.filter-reason {
+  flex: 1 0 100%;
+  margin-top: 2px;
+  color: var(--faint);
+  font-size: 0.72rem;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 980px) {
+  .filter-list-head span:nth-child(2),
+  .filter-hosts { display: none; }
+  .filter-list-head span:nth-child(3) { flex: 0 0 210px; }
+  .filter-state { flex: 0 0 210px; }
+}
+
+/* `.settings-card label` is more specific than `.filter-row`; restore the
+   row layout for the filter view (CEP 9/10 have no :where() to lower it). */
+.settings-card .filter-row {
+  display: flex;
+  align-items: center;
+  margin: 0;
+  font: inherit;
+  letter-spacing: normal;
+  color: var(--fg);
+}
+.settings-card .filter-row .filter-name,
+.settings-card .filter-row .filter-hosts,
+.settings-card .filter-row .filter-state {
+  font: inherit;
+  letter-spacing: normal;
+}
+
+/* Plugin filter popup (triggered from the topbar). */
+.filter-trigger { display: inline-flex; align-items: center; }
+.filter-trigger .nav-badge { margin-left: 6px; }
+.filter-dialog {
+  width: 760px;
+  max-width: 94vw;
+  max-height: 86vh;
+  overflow: auto;
+  padding: 16px 18px;
+}
+.filter-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; }
+.filter-dialog-head h3 { margin: 2px 0 8px; }
+.filter-dialog .hint { margin: 6px 0 10px; }
+.filter-dialog .filter-list { max-height: 360px; }
+.filter-dialog-actions { display: flex; justify-content: flex-end; gap: 7px; margin: 10px 0 4px; }
+html.legacy-flex-gap .filter-dialog-actions > * + * { margin-left: 7px; }
+/* `.dialog label` is more specific than `.filter-row`; restore the row layout. */
+.dialog .filter-row {
+  display: flex;
+  align-items: center;
+  margin: 0;
+  font: inherit;
+  letter-spacing: normal;
+  color: var(--fg);
+}
+.dialog .filter-row .filter-name,
+.dialog .filter-row .filter-hosts,
+.dialog .filter-row .filter-state {
+  font: inherit;
+  letter-spacing: normal;
+}

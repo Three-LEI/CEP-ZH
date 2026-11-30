@@ -2,9 +2,10 @@
 // cep-zh: Adobe CEP universal injection localizer (research prototype).
 //
 //   node cli.mjs scan     [--hosts AEFT,PPRO] [--only flow] [--json]
-//   node cli.mjs enable   [--hosts ...] [--only ...] [--start 39300] [--dry-run] [--elevate]
+//   node cli.mjs enable   [--hosts ...] [--only ...] [--start 39300] [--dry-run] [--elevate] [--no-fetch-rules]
 //   node cli.mjs baseline  record current extension paths for new-plugin detection
-//   node cli.mjs disable
+//   node cli.mjs disable  [--bundle <bundleId>] [--only <bundleId>]
+//   node cli.mjs rules    [--fetch] [--url <url>] [--json]
 //   node cli.mjs status
 //   node cli.mjs agent    [--once] [--catalog] [--verbose]
 //   node cli.mjs catalog  [--all | --port 39210]
@@ -25,12 +26,17 @@ import {
 } from './lib/ports.mjs';
 import {
   readDebugFile, mergeDebugEntries, writeDebugFile, debugPathFor, hashText, restoreDebugFile, serializeDebug,
+  BACKUP_SUFFIX,
 } from './lib/debugfile.mjs';
 import { canWriteDir } from './lib/net.mjs';
 import { discoverLivePanels, buildPortIndex, resolveLiveTarget } from './lib/live.mjs';
 import { listTargets, connect, evaluate } from './lib/cdp.mjs';
 import { EXTRACT_EXPR, mergeCatalog, saveCatalog, catalogPathFor } from './lib/catalog.mjs';
 import { writeDebugBaseline } from './lib/baseline.mjs';
+import {
+  effectiveSkip, readControlSkip, readRulesCache, fetchRemoteRules, rulesAgeMs, skipRuleSummary,
+  REMOTE_RULES_URLS,
+} from './lib/rules.mjs';
 
 const TOOL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CATALOG_DIR = path.join(TOOL_DIR, 'catalog');
@@ -64,6 +70,85 @@ function hostsFor(values, scan) {
   }
   return detectInstalledHosts();
 }
+
+/** A .debug written (or merged) by CEP-ZH carries this marker. */
+function isCepZhDebug(file) {
+  try { return fs.readFileSync(file, 'utf8').includes('generated/merged by cep-zh'); } catch { return false; }
+}
+
+/**
+ * Remove debug files that belong to (newly) skipped plugins. Only files CEP-ZH
+ * created/merged are touched: a developer's own .debug is restored from the
+ * one-time backup when possible, otherwise left alone.
+ */
+function cleanupSkippedDebug(scan, skipMap, state) {
+  const skipped = new Set([...skipMap.keys()].map(String));
+  if (!skipped.size) return { restored: 0, removed: 0, kept: 0 };
+  let restored = 0;
+  let removed = 0;
+  let kept = 0;
+  const files = state.files || (state.files = {});
+
+  for (const [file, meta] of Object.entries(files)) {
+    if (!skipped.has(String(meta.bundleId || ''))) continue;
+    if (!fs.existsSync(file)) { delete files[file]; continue; }
+    try {
+      const current = fs.readFileSync(file, 'utf8');
+      if (meta.hash && hashText(current) !== meta.hash) {
+        console.log(`skip (file changed by someone else): ${file}`);
+        kept++;
+        continue;
+      }
+      const res = restoreDebugFile(meta.basePath, meta);
+      if (res.restored === 'backup') restored++;
+      else if (res.restored === 'deleted') removed++;
+      delete files[file];
+    } catch (err) {
+      console.log(`skip (${err.message}): ${file}`);
+      kept++;
+    }
+  }
+
+  // Files whose state entry was lost (older versions) but still carry the marker.
+  for (const bundle of scan.bundles) {
+    if (!skipped.has(String(bundle.bundleId || ''))) continue;
+    const file = debugPathFor(bundle.basePath);
+    if (files[file] || !fs.existsSync(file) || !isCepZhDebug(file)) continue;
+    const backup = file + BACKUP_SUFFIX;
+    try {
+      if (fs.existsSync(backup)) {
+        fs.copyFileSync(backup, file);
+        restored++;
+      } else {
+        fs.unlinkSync(file);
+        removed++;
+      }
+    } catch (err) {
+      console.log(`skip (${err.message}): ${file}`);
+      kept++;
+    }
+  }
+
+  if (restored || removed) saveState(state);
+  return { restored, removed, kept };
+}
+
+/** Fetch remote rules when the cache is missing/stale; never fail the command. */
+async function maybeFetchRules(values) {
+  if (values['no-fetch-rules']) return null;
+  const cache = readRulesCache();
+  if (rulesAgeMs(cache) < 6 * 60 * 60 * 1000) return null;
+  const custom = splitList(values['rules-url']);
+  const res = await fetchRemoteRules({
+    urls: custom.length ? custom : REMOTE_RULES_URLS,
+    timeoutMs: Number(values['rules-timeout']) || 6000,
+    totalTimeoutMs: 10000,
+  });
+  if (res.ok) console.log(`rules: fetched ${res.remote.length} plugin(s) from ${res.url}`);
+  else console.log(`rules: using cached/builtin rules (${res.error})`);
+  return res;
+}
+
 
 function cmdScan(argv) {
   const values = parse('scan', argv, {
@@ -134,16 +219,37 @@ async function cmdEnable(argv) {
     hosts: { type: 'string' }, 'all-hosts': { type: 'boolean', default: false },
     only: { type: 'string' }, start: { type: 'string' }, 'dry-run': { type: 'boolean', default: false },
     elevate: { type: 'boolean', default: false },
+    'no-fetch-rules': { type: 'boolean', default: false },
+    'rules-url': { type: 'string' }, 'rules-timeout': { type: 'string' },
   });
   const scan = scanExtensions();
   const hosts = hostsFor(values, scan);
-  const targets = filterTargets(extensionsForHosts(scan, hosts), { only: splitList(values.only) });
+  const state = loadState();
+  await maybeFetchRules(values);
+  const cache = readRulesCache();
+  const skipMap = effectiveSkip({ userSkip: readControlSkip(), cache });
+
+  let targets = filterTargets(extensionsForHosts(scan, hosts), { only: splitList(values.only) });
   if (!targets.length) {
     console.log('no matching CEP extension found for hosts', hosts.join(','));
     return 1;
   }
+  const ruleSkipped = targets.filter((t) => skipMap.has(String(t.bundle.bundleId || '')));
+  if (ruleSkipped.length) {
+    const ids = [...new Set(ruleSkipped.map((t) => String(t.bundle.bundleId || '')))];
+    console.log(`rules: skip ${ids.length} plugin(s): ${ids.join(', ')}`);
+    targets = targets.filter((t) => !skipMap.has(String(t.bundle.bundleId || '')));
+  }
+  const cleanup = cleanupSkippedDebug(scan, skipMap, state);
+  if (cleanup.restored || cleanup.removed) {
+    console.log(`rules: cleaned ${cleanup.removed} generated .debug / restored ${cleanup.restored} backup(s)`);
+  }
+  if (!targets.length) {
+    if (!values['dry-run']) saveState(state);
+    console.log('all matching plugins are excluded by the skip rules');
+    return 0;
+  }
 
-  const state = loadState();
   state.startPort = Number(values.start || state.startPort || DEFAULT_START_PORT);
   // Reserve every port already declared anywhere (including hosts not in this run),
   // so two Adobe apps never fight over the same loopback debug port.
@@ -303,11 +409,30 @@ async function cmdEnable(argv) {
   return failed.length ? 4 : 0;
 }
 
-function cmdDisable() {
+function cmdDisable(argv) {
+  const values = parse('disable', argv, {
+    bundle: { type: 'string' }, only: { type: 'string' },
+  });
+  const filter = new Set(splitList(values.bundle || values.only));
+
+  // Targeted skip (manager uncheck / Agent) also has to remove a marker .debug
+  // whose state entry is missing (older versions, or the file was re-created).
+  if (filter.size) {
+    const scan = scanExtensions();
+    const state = loadState();
+    const skipMap = new Map([...filter].map((id) => [id, { bundleId: id }]));
+    const res = cleanupSkippedDebug(scan, skipMap, state);
+    console.log(`restored ${res.restored} backups, deleted ${res.removed} generated .debug files, skipped ${res.kept}`);
+    console.log('Restart Adobe applications so CEP stops opening debug ports.');
+    return 0;
+  }
+
   const state = loadState();
   const files = state.files || {};
   let restored = 0, removed = 0, skipped = 0;
   for (const [file, meta] of Object.entries(files)) {
+    const bundleId = String(meta.bundleId || '');
+    if (filter.size && !filter.has(bundleId)) continue;
     if (!fs.existsSync(file)) { delete state.files[file]; continue; }
     try {
       const current = fs.readFileSync(file, 'utf8');
@@ -330,6 +455,40 @@ function cmdDisable() {
   console.log('Restart Adobe applications so CEP stops opening debug ports.');
   return 0;
 }
+
+async function cmdRules(argv) {
+  const values = parse('rules', argv, {
+    fetch: { type: 'boolean', default: false }, print: { type: 'boolean', default: false },
+    json: { type: 'boolean', default: false }, url: { type: 'string' },
+    timeout: { type: 'string' },
+  });
+  let fetched = null;
+  if (values.fetch) {
+    const urls = splitList(values.url);
+    fetched = await fetchRemoteRules({
+      urls: urls.length ? urls : REMOTE_RULES_URLS,
+      timeoutMs: Number(values.timeout) || 8000,
+    });
+    if (!fetched.ok) {
+      console.error('rules fetch failed:', fetched.error);
+      if (!values.json) return 1;
+    }
+  }
+  const cache = readRulesCache();
+  const summary = skipRuleSummary({ cache });
+  if (values.json) {
+    console.log(JSON.stringify({ fetched, ...summary }, null, 2));
+  } else {
+    console.log(`rules: builtin=${summary.builtin.length} remote=${summary.remote.length} effective=${summary.entries.length}`);
+    console.log(`cache: ${cache.fetchedAt || '(never)'}  source: ${cache.source || '(builtin only)'}`);
+    for (const e of summary.entries) {
+      console.log(`  ${e.bundleId}  [${e.source}${e.locked ? ', locked' : ''}]${e.reason ? '  ' + e.reason : ''}`);
+    }
+    if (fetched && fetched.ok) console.log(`fetched: ${fetched.url} -> ${fetched.remote.length} plugin(s)`);
+  }
+  return fetched && !fetched.ok && !cache.remote.length ? 1 : 0;
+}
+
 
 async function cmdStatus(argv) {
   const values = parse('status', argv, { json: { type: 'boolean', default: false } });
@@ -420,8 +579,9 @@ function help() {
 
 Usage:
   node cli.mjs scan     [--hosts AEFT,PPRO] [--only flow] [--json]
-  node cli.mjs enable   [--hosts ...] [--only ...] [--start 39300] [--dry-run] [--elevate]
-  node cli.mjs disable
+  node cli.mjs enable   [--hosts ...] [--only ...] [--start 39300] [--dry-run] [--elevate] [--no-fetch-rules]
+  node cli.mjs disable  [--bundle <bundleId>]
+  node cli.mjs rules    [--fetch] [--url <url>] [--json]
   node cli.mjs status   [--json]
   node cli.mjs agent    [--once] [--catalog] [--verbose] [--interval 2000]
   node cli.mjs catalog  [--all | --port 39210]
@@ -429,7 +589,9 @@ Usage:
 How it works:
   1. enable writes a per-extension ".debug" file (official CEP remote-debugging
      config) into each extension folder, allocating one localhost port per
-     extension / host pair.
+     extension / host pair. Plugins in the skip rules (builtin + remote +
+     control.json skipPlugins) are never written and their generated .debug is
+     removed.
   2. Restart the Adobe application.
   3. agent watches CEPHtmlEngine.exe's localhost DevTools ports, attaches over
      CDP and injects runtime/runtime.js plus a dictionary into every panel.
@@ -453,6 +615,7 @@ switch (command) {
   case 'enable': code = await cmdEnable(rest); break;
   case 'baseline': code = cmdBaseline(); break;
   case 'disable': code = cmdDisable(rest); break;
+  case 'rules': code = await cmdRules(rest); break;
   case 'status': code = await cmdStatus(rest); break;
   case 'catalog': code = await cmdCatalog(rest); break;
   case 'agent': code = spawnAgent(rest); break;

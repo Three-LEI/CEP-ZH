@@ -29,6 +29,7 @@
       </div>
     </div>
     <div class="top-actions">
+      <button id="btnFilterPanel" class="btn filter-trigger" type="button" title="插件过滤 / 不汉化名单">插件过滤<span id="filterBadge" class="nav-badge hidden">0</span></button>
       <div class="theme-switch" role="group" aria-label="主题">
         <button type="button" data-set-theme="light">LIGHT</button>
         <button type="button" data-set-theme="dark">DARK</button>
@@ -397,6 +398,26 @@
   </footer>
 
   <div id="toast" class="toast"></div>
+
+  <dialog id="filterDialog" class="dialog filter-dialog">
+    <div class="filter-dialog-head">
+      <div>
+        <div class="eyebrow">PLUGIN FILTER / SKIP RULES</div>
+        <h3>不汉化名单</h3>
+      </div>
+      <button id="btnCloseFilter" class="btn icon" type="button" title="关闭">×</button>
+    </div>
+    <p class="hint">默认全部勾选。取消勾选后不注入该插件，并删除它目录下由 CEP-ZH 生成的 <code>.debug</code>。</p>
+    <div class="filter-status" id="filterStatus">规则加载中…</div>
+    <div class="filter-list-head"><span>插件</span><span>HOSTS</span><span>状态</span><span></span></div>
+    <div id="filterList" class="filter-list"></div>
+    <div class="filter-dialog-actions">
+      <button id="btnRulesRefresh" class="btn" type="button" title="从 GitHub 重新拉取项目维护的过滤规则">同步远程规则</button>
+      <button id="btnFilterAll" class="btn" type="button">全选</button>
+      <button id="btnFilterNone" class="btn" type="button">全不选</button>
+    </div>
+    <p class="hint">带锁的插件由项目远程规则或内置规则强制跳过，不能勾选。取消勾选会立即写入 <code>control.json</code>，Agent 会删除对应 <code>.debug</code>；重新勾选后需要重启对应 Adobe 应用或重新打开插件，才会重新注入。</p>
+  </dialog>
 
   <dialog id="addDialog" class="dialog">
     <form method="dialog" id="addForm">

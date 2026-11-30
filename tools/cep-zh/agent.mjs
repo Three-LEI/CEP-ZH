@@ -15,6 +15,9 @@ import { isTranslatable, loadTranslationConfig, translateStrings } from './lib/t
 import { loadState } from './lib/ports.mjs';
 import { loadDebugBaseline, writeDebugBaseline } from './lib/baseline.mjs';
 import { canWriteDir, listLoopbackListeningPorts } from './lib/net.mjs';
+import {
+  effectiveSkip, readControlSkip, readRulesCache, fetchRemoteRules, rulesAgeMs, skipRuleSummary,
+} from './lib/rules.mjs';
 
 const TOOL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CATALOG_DIR = path.join(TOOL_DIR, 'catalog');
@@ -212,6 +215,14 @@ if (!debugBaseline) debugBaseline = createDebugBaseline();
 let dicts = loadDictionaries();
 let portIndex = buildPortIndex(scan);
 let control = readControl();
+let rulesCache = readRulesCache();
+let skipMap = new Map();
+let rulesFetching = false;
+const RULES_REFRESH_MS = 6 * 60 * 60 * 1000;
+
+function reloadSkipMap() {
+  skipMap = effectiveSkip({ userSkip: control.skipPlugins, cache: rulesCache });
+}
 clearStaleRepairToken();
 const sessions = new Map(); // port -> session
 const autoCollected = new Set(); // bundleId|url
@@ -225,6 +236,7 @@ let lastTranslationToken = '';
 let lastTestToken = '';
 let apiTest = null;
 let lastRepairToken = '';
+let lastRulesRefreshToken = '';
 let lastRepair = null;
 let lastMaintainToken = '';
 let lastMaintain = null;
@@ -263,6 +275,9 @@ function readControl() {
       captureViewportOnly: j.captureViewportOnly === true,
       selectedBundle: String(j.selectedBundle || ''),
       disabledPlugins: Array.isArray(j.disabledPlugins) ? j.disabledPlugins.map(String) : [],
+      skipPlugins: Array.isArray(j.skipPlugins) ? j.skipPlugins.map(String) : [],
+      rulesRefreshToken: j.rulesRefreshToken ? String(j.rulesRefreshToken) : '',
+      rulesRefreshRequestedAt: Number(j.rulesRefreshRequestedAt) || 0,
       collectToken: j.collectToken ? String(j.collectToken) : '',
       repairDebugToken: j.repairDebugToken ? String(j.repairDebugToken) : '',
       repairDebugRequestedAt: Number(j.repairDebugRequestedAt) || 0,
@@ -285,6 +300,7 @@ function readControl() {
     return {
       enabled: true, autoCapture: true, autoTranslate: false, captureSelected: false,
       captureViewportOnly: false, selectedBundle: '', disabledPlugins: [], collectToken: '',
+      skipPlugins: [], rulesRefreshToken: '', rulesRefreshRequestedAt: 0,
       repairDebugToken: '', repairDebugRequestedAt: 0, testApiTask: null, translationTask: null,
       maintainTask: null,
     };
@@ -328,6 +344,184 @@ function isPluginDisabled(bundle, extId) {
   const ids = pluginIds(bundle, extId);
   return ids.some((id) => control.disabledPlugins.includes(id));
 }
+
+/** A plugin in the skip rules is never attached to: no .debug, no injection. */
+function isPluginSkipped(bundle, extId) {
+  const ids = pluginIds(bundle, extId);
+  return ids.some((id) => skipMap.has(id));
+}
+
+function skipReasonFor(bundle, extId) {
+  for (const id of pluginIds(bundle, extId)) {
+    const rule = skipMap.get(id);
+    if (rule) return rule;
+  }
+  return null;
+}
+
+function refreshScan() {
+  try {
+    scan = scanExtensions();
+    installedHosts = new Set(detectInstalledHosts());
+    portIndex = buildPortIndex(scan);
+  } catch (err) {
+    vlog('rescan failed', err.message);
+  }
+  refreshDebugBaseline();
+}
+
+function spawnCli(args) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(process.execPath, [CLI_PATH, ...args], {
+        cwd: TOOL_DIR, windowsHide: true, stdio: 'ignore',
+      });
+    } catch {
+      resolve(-1);
+      return;
+    }
+    child.on('error', () => resolve(-1));
+    child.on('exit', (code) => resolve(code == null ? -1 : code));
+  });
+}
+
+/** Apply a change of the effective skip set (user toggle or new remote rule). */
+async function applySkipChanges(previousIds, nextIds) {
+  const prev = new Set(previousIds);
+  const next = new Set(nextIds);
+  const added = [...next].filter((id) => !prev.has(id));
+  const removed = [...prev].filter((id) => !next.has(id));
+  let dirty = false;
+
+  for (const id of added) {
+    // Stop translating/attaching to any live panel of this plugin first.
+    for (const [port, session] of [...sessions]) {
+      if (!pluginIds(session.bundle, session.extId).includes(id)) continue;
+      try { await offSession(session); } catch {}
+      try { session.client.close(); } catch {}
+      sessions.delete(port);
+      dirty = true;
+    }
+    const code = await spawnCli(['disable', '--bundle', id]);
+    autoLog(null, 'skip', `bundle=${id} action=disable exit=${code}`);
+    log(`[skip] ${id} -> .debug removed (exit ${code})`);
+  }
+
+  for (const id of removed) {
+    if (skipMap.has(id)) continue; // still locked by builtin/remote rules
+    const code = await spawnCli(['enable', '--only', id, '--hosts', [...installedHosts].join(',')]);
+    autoLog(null, 'skip', `bundle=${id} action=enable exit=${code}`);
+    log(`[skip] ${id} -> .debug restored/re-created (exit ${code})`);
+  }
+
+  if (added.length || removed.length) {
+    refreshScan();
+    dirty = true;
+  }
+  if (dirty) writeState(panelState(lastLive));
+}
+
+async function maybeFetchRules(force) {
+  if (rulesFetching) return;
+  if (!force && rulesAgeMs(rulesCache) < RULES_REFRESH_MS) return;
+  rulesFetching = true;
+  try {
+    const before = [...skipMap.keys()];
+    const res = await fetchRemoteRules();
+    if (res.ok) {
+      rulesCache = readRulesCache();
+      reloadSkipMap();
+      autoLog(null, 'rules', `fetched=${res.remote.length} source="${clip(res.url, 90)}"`);
+      log(`[rules] fetched ${res.remote.length} plugin(s) from ${res.url}`);
+      await applySkipChanges(before, [...skipMap.keys()]);
+      writeState(panelState(lastLive));
+    } else {
+      autoLog(null, 'rules', `fetch-failed "${clip(res.error, 120)}"`);
+      vlog('[rules] fetch failed', res.error);
+    }
+  } catch (err) {
+    autoLog(null, 'rules', `fetch-error "${clip(err.message, 120)}"`);
+  } finally {
+    rulesFetching = false;
+  }
+}
+
+function clearRulesRefreshToken() {
+  if (!control.rulesRefreshToken) return;
+  const at = Number(control.rulesRefreshRequestedAt) || 0;
+  if (at && Date.now() - at < 120000) return;
+  try {
+    const raw = JSON.parse(fs.readFileSync(CONTROL_PATH, 'utf8').replace(/^\uFEFF/, ''));
+    delete raw.rulesRefreshToken;
+    delete raw.rulesRefreshRequestedAt;
+    fs.writeFileSync(CONTROL_PATH, JSON.stringify(raw, null, 2));
+    control.rulesRefreshToken = '';
+    control.rulesRefreshRequestedAt = 0;
+  } catch (err) {
+    vlog('stale rules token cleanup failed', err.message);
+  }
+}
+
+/** Remove .debug for every skipped plugin at Agent start (and on remote rule changes). */
+async function cleanupSkippedDebugAtBoot() {
+  const ids = [...skipMap.keys()];
+  if (!ids.length) return;
+  let changed = false;
+  for (const id of ids) {
+    const bundle = scan.bundles.find((b) => String(b.bundleId || '') === id);
+    if (!bundle || !bundle.hasDebugFile) continue;
+    const code = await spawnCli(['disable', '--bundle', id]);
+    autoLog(null, 'skip', `bundle=${id} action=boot-cleanup exit=${code}`);
+    if (code === 0) changed = true;
+  }
+  if (changed) refreshScan();
+}
+
+/** Snapshot used by the manager's filter view. */
+function buildPluginCatalog() {
+  const out = new Map();
+  for (const bundle of scan.bundles) {
+    const id = String(bundle?.bundleId || '');
+    if (!id || id.startsWith('cep.zh.')) continue;
+    let entry = out.get(id);
+    if (!entry) {
+      entry = {
+        bundleId: id, name: '', hosts: [], installed: [], hasDebug: false,
+        skipped: false, locked: false, reason: '', source: '', live: false,
+      };
+      out.set(id, entry);
+    }
+    const name = manifestDisplayName(bundle);
+    if (name && !entry.name) entry.name = name;
+    for (const h of bundle.hosts || []) {
+      if (h.name && !entry.hosts.includes(h.name)) entry.hosts.push(h.name);
+      if (h.name && installedHosts.has(h.name) && !entry.installed.includes(h.name)) entry.installed.push(h.name);
+    }
+    entry.hasDebug = entry.hasDebug || !!bundle.hasDebugFile;
+    const rule = skipMap.get(id);
+    if (rule) {
+      entry.skipped = true;
+      entry.locked = !!rule.locked;
+      entry.reason = rule.reason || '';
+      entry.source = rule.source || '';
+    }
+  }
+  for (const [id, rule] of skipMap) {
+    if (out.has(id)) continue;
+    out.set(id, {
+      bundleId: id, name: '', hosts: [], installed: [], hasDebug: false,
+      skipped: true, locked: !!rule.locked, reason: rule.reason || '',
+      source: rule.source || '', live: false, missing: true,
+    });
+  }
+  for (const session of sessions.values()) {
+    const id = String(session.bundle?.bundleId || session.extId || '');
+    if (id && out.has(id)) out.get(id).live = true;
+  }
+  return [...out.values()].sort((a, b) => a.bundleId.localeCompare(b.bundleId));
+}
+
 
 function sessionMatchesSelected(session, want) {
   const key = pluginKey(session.bundle, session.extId).toLowerCase();
@@ -403,6 +597,9 @@ function pendingDebug() {
     if (!bundle || bundle.hasDebugFile) continue;
     const bundleId = String(bundle.bundleId || '');
     if (!bundleId || bundleId.startsWith('cep.zh.')) continue;
+    // A skipped plugin never gets a debug port, so it must not show up as
+    // "missing .debug" in the manager either.
+    if (skipMap.has(bundleId)) continue;
     // A missing .debug is actionable even when it existed at baseline time.
     // Baseline tracks the initial state, but a later manual deletion (or a
     // plugin update) must still surface in the manager.
@@ -424,6 +621,10 @@ function writeState(panels) {
       enabled: control.enabled,
       autoCapture: control.autoCapture,
       disabledPlugins: control.disabledPlugins,
+      skipPlugins: [...skipMap.keys()].sort(),
+      skipRules: skipRuleSummary({ userSkip: control.skipPlugins, cache: rulesCache }),
+      pluginCatalog: buildPluginCatalog(),
+      rulesRefreshAt: rulesCache.fetchedAt || '',
       lastCollect,
       translation,
       apiTest,
@@ -1014,11 +1215,17 @@ async function syncControl() {
   controlBusy = true;
   try {
     const next = readControl();
+    const skipChanged = JSON.stringify([...next.skipPlugins].sort()) !== JSON.stringify([...control.skipPlugins].sort());
     const changed = next.enabled !== control.enabled ||
       JSON.stringify(next.disabledPlugins) !== JSON.stringify(control.disabledPlugins);
     const autoChanged = next.autoCapture !== control.autoCapture;
     const autoTranslateChanged = next.autoTranslate !== control.autoTranslate;
+    const beforeSkip = [...skipMap.keys()];
     control = next;
+    if (skipChanged) {
+      reloadSkipMap();
+      autoLog(null, 'control', `skipPlugins=${control.skipPlugins.join(',') || '-'}`);
+    }
     if (autoChanged) {
       autoLog(null, 'control', `autoCapture=${control.autoCapture}`);
       if (!control.autoCapture) {
@@ -1051,6 +1258,7 @@ async function syncControl() {
       }
       writeState(panelState(lastLive));
     }
+    if (skipChanged) await applySkipChanges(beforeSkip, [...skipMap.keys()]);
     if (changed) await applyControl();
     if (control.translationTask && control.translationTask.token !== lastTranslationToken) {
       lastTranslationToken = control.translationTask.token;
@@ -1069,6 +1277,10 @@ async function syncControl() {
     if (control.repairDebugToken && control.repairDebugToken !== lastRepairToken) {
       lastRepairToken = control.repairDebugToken;
       repairPendingDebug(control.repairDebugToken);
+    }
+    if (control.rulesRefreshToken && control.rulesRefreshToken !== lastRulesRefreshToken) {
+      lastRulesRefreshToken = control.rulesRefreshToken;
+      maybeFetchRules(true).catch((err) => vlog('rules refresh failed', err.message));
     }
   } finally {
     controlBusy = false;
@@ -1794,6 +2006,11 @@ async function injectPanel(live) {
   // Never inject into our own manager/agent panels: the editor must keep its
   // original English dictionary keys and its own Chinese UI.
   if (bundleId.startsWith('cep.zh.')) return null;
+  const skipRule = skipReasonFor(bundle, extId);
+  if (skipRule) {
+    vlog('[skip]', live.port, bundleId, 'skip-rule:' + skipRule.source);
+    return null;
+  }
   if (!control.enabled || isPluginDisabled(bundle, extId)) {
     vlog('[skip]', live.port, bundleId, 'disabled');
     return null;
@@ -1915,7 +2132,7 @@ function panelState(live) {
     const bundle = resolved?.bundle || session?.bundle || null;
     const extId = resolved?.extId || session?.extId || '';
     const bundleId = bundle?.bundleId || '';
-    const disabled = !control.enabled || isPluginDisabled(bundle, extId);
+    const disabled = !control.enabled || isPluginDisabled(bundle, extId) || isPluginSkipped(bundle, extId);
     return {
       port: item.port,
       pid: item.pid,
@@ -2154,7 +2371,11 @@ async function main() {
   if (args['host-pid']) log(`host-pid=${args['host-pid']}${args['host-id'] ? ' host-id=' + args['host-id'] : ''}`);
   autoLog(null, 'boot', `pid=${process.pid} interval=${args.interval} autoCapture=${control.autoCapture} autoTranslate=${control.autoTranslate} translationRunning=${translationRunning} pendingCollectToken=${control.collectToken ? 'yes' : 'no'} log=${AUTO_LOG_PATH}`);
   setAutoTranslateState({ status: 'idle', message: control.autoTranslate ? '已开启' : '未开启' });
+  reloadSkipMap();
+  clearRulesRefreshToken();
+  await cleanupSkippedDebugAtBoot();
   writeState([]);
+  maybeFetchRules(false).catch((err) => vlog('boot rules fetch failed', err.message));
 
   if (args.once) {
     const count = await tick();
@@ -2165,6 +2386,7 @@ async function main() {
 
   watchDictionaries();
   watchControl();
+  setInterval(() => { maybeFetchRules(false).catch((err) => vlog('rules refresh failed', err.message)); }, RULES_REFRESH_MS);
   if (!args['no-rescan']) {
     setInterval(() => {
       try {

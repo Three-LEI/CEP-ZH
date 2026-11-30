@@ -64,7 +64,7 @@
   var S = {
     view: 'plugin',
     key: null,
-    control: { enabled: true, autoCapture: true, autoTranslate: false, captureSelected: false, captureViewportOnly: false, selectedBundle: '', disabledPlugins: [], collectToken: '' },
+    control: { enabled: true, autoCapture: true, autoTranslate: false, captureSelected: false, captureViewportOnly: false, selectedBundle: '', disabledPlugins: [], skipPlugins: [], collectToken: '' },
     agent: null,
     common: { strings: {}, patterns: [] },
     filter: 'all',
@@ -99,6 +99,10 @@
     lastAutoTranslateSeen: '',
     maintainToken: '',
     lastMaintainSeen: '',
+    filterSearch: '',
+    rulesRefreshToken: '',
+    rulesRefreshAt: 0,
+    rulesFetchedAtSeen: '',
   };
 
   function $(id) { return document.getElementById(id); }
@@ -259,6 +263,7 @@
       captureViewportOnly: c.captureViewportOnly === true,
       selectedBundle: c.selectedBundle || '',
       disabledPlugins: Array.isArray(c.disabledPlugins) ? c.disabledPlugins : [],
+      skipPlugins: Array.isArray(c.skipPlugins) ? c.skipPlugins.map(String) : [],
       collectToken: c.collectToken || '',
     };
     if ($('autoCaptureToggle')) $('autoCaptureToggle').checked = S.control.autoCapture;
@@ -270,6 +275,7 @@
     var current = readJson(CONTROL, {});
     var next = Object.assign({}, current, patch || {});
     if (!Array.isArray(next.disabledPlugins)) next.disabledPlugins = [];
+    if (!Array.isArray(next.skipPlugins)) next.skipPlugins = [];
     if (writeJson(CONTROL, next)) {
       S.control = {
         enabled: next.enabled !== false,
@@ -279,6 +285,7 @@
         captureViewportOnly: next.captureViewportOnly === true,
         selectedBundle: next.selectedBundle || '',
         disabledPlugins: next.disabledPlugins,
+        skipPlugins: Array.isArray(next.skipPlugins) ? next.skipPlugins.map(String) : [],
         collectToken: next.collectToken || '',
       };
       if ($('autoCaptureToggle')) $('autoCaptureToggle').checked = S.control.autoCapture;
@@ -648,6 +655,199 @@
     Array.prototype.forEach.call(document.querySelectorAll('.plugin-item'), function (el) {
       el.onclick = function () { selectPlugin(el.getAttribute('data-key')); };
     });
+  }
+
+  /* ---------------- filter / skip rules ---------------- */
+
+  function skipRuleMap() {
+    var map = {};
+    var rules = (S.agent && S.agent.skipRules) || {};
+    (rules.entries || []).forEach(function (e) {
+      if (e && e.bundleId) map[e.bundleId] = e;
+    });
+    (S.control.skipPlugins || []).forEach(function (id) {
+      if (!map[id]) map[id] = { bundleId: id, source: 'user', locked: false, reason: '用户选择不汉化' };
+    });
+    return map;
+  }
+
+  function filterCatalog() {
+    var cat = (S.agent && Array.isArray(S.agent.pluginCatalog)) ? S.agent.pluginCatalog.slice() : [];
+    var seen = {};
+    cat.forEach(function (p) { if (p && p.bundleId) seen[p.bundleId] = true; });
+    pluginKeys().forEach(function (key) {
+      if (seen[key]) return;
+      seen[key] = true;
+      cat.push({
+        bundleId: key, name: pluginLabel(key), hosts: [], installed: [], hasDebug: false,
+        skipped: false, locked: false, reason: '', source: '', live: false,
+      });
+    });
+    var rules = skipRuleMap();
+    Object.keys(rules).forEach(function (id) {
+      if (seen[id]) return;
+      seen[id] = true;
+      cat.push({
+        bundleId: id, name: '', hosts: [], installed: [], hasDebug: false,
+        skipped: true, locked: !!rules[id].locked, reason: rules[id].reason || '',
+        source: rules[id].source || '', live: false, missing: true,
+      });
+    });
+    cat.forEach(function (p) {
+      var r = rules[p.bundleId];
+      p.skipped = !!r;
+      p.locked = !!(r && r.locked);
+      p.reason = r ? (r.reason || '') : '';
+      p.source = r ? (r.source || '') : '';
+    });
+    cat.sort(function (a, b) {
+      if (!!a.live !== !!b.live) return a.live ? -1 : 1;
+      if (!!a.skipped !== !!b.skipped) return a.skipped ? 1 : -1;
+      return String(a.name || a.bundleId).localeCompare(String(b.name || b.bundleId));
+    });
+    return cat;
+  }
+
+  function formatRuleTime(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    if (!isFinite(d.getTime())) return iso;
+    function p(n) { return n < 10 ? '0' + n : String(n); }
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  function filterDialogOpen() {
+    var d = $('filterDialog');
+    return !!(d && d.open);
+  }
+
+  function openFilterDialog() {
+    var d = $('filterDialog');
+    if (!d || d.open) return;
+    renderFilter();
+    if (d.showModal) d.showModal();
+    else d.setAttribute('open', '');
+    setTimeout(refreshAgent, 300);
+  }
+
+  function closeFilterDialog() {
+    var d = $('filterDialog');
+    if (!d) return;
+    if (d.close) d.close();
+    else d.removeAttribute('open');
+  }
+
+  function updateFilterBadge() {
+    var badge = $('filterBadge');
+    if (!badge) return;
+    var map = {};
+    var rules = (S.agent && S.agent.skipRules) || {};
+    (rules.entries || []).forEach(function (e) { if (e && e.bundleId) map[e.bundleId] = true; });
+    (S.control.skipPlugins || []).forEach(function (id) { map[id] = true; });
+    var n = Object.keys(map).length;
+    badge.textContent = String(n);
+    badge.classList.toggle('hidden', n === 0);
+  }
+
+  function renderFilter() {
+    var list = $('filterList');
+    if (!list) return;
+    var rules = (S.agent && S.agent.skipRules) || {};
+    var entries = rules.entries || [];
+    var builtin = (rules.builtin || []).length;
+    var remote = (rules.remote || []).length;
+    var status = $('filterStatus');
+    if (status) {
+      var src = rules.source ? String(rules.source).replace(/^.*\//, '') : '';
+      status.textContent = '规则 v' + (rules.version || 1) +
+        ' · 内置 ' + builtin + ' · 远程 ' + remote +
+        (rules.fetchedAt ? (' · 同步于 ' + formatRuleTime(rules.fetchedAt)) : ' · 远程规则尚未同步') +
+        (src ? (' · ' + src) : '');
+    }
+    var cat = filterCatalog();
+    var skipped = cat.filter(function (p) { return p.skipped; }).length;
+    var badge = $('filterBadge');
+    if (badge) {
+      badge.textContent = String(skipped);
+      badge.classList.toggle('hidden', skipped === 0);
+    }
+    var html = '';
+    cat.forEach(function (p) {
+      var checked = !p.skipped;
+      var stateText = p.locked
+        ? (p.source === 'builtin' ? '内置禁用' : '远程禁用')
+        : (p.skipped ? '已跳过' : '汉化中');
+      var rowClass = p.locked ? 'locked' : (p.skipped ? 'skipped' : '');
+      var hosts = (p.installed && p.installed.length ? p.installed : p.hosts) || [];
+      html += '<label class="filter-row ' + rowClass + '" data-id="' + esc(p.bundleId) + '">' +
+        '<span class="filter-check"><input type="checkbox" data-filter-id="' + esc(p.bundleId) + '"' +
+          (checked ? ' checked' : '') + (p.locked ? ' disabled' : '') + ' /></span>' +
+        '<span class="filter-name"><b>' + esc(p.name || p.bundleId) + '</b><small>' + esc(p.bundleId) + '</small></span>' +
+        '<span class="filter-hosts">' + esc(hosts.join(', ') || '-') + '</span>' +
+        '<span class="filter-state"><span class="filter-badge ' + (p.locked ? 'locked' : (p.skipped ? 'skipped' : 'on')) + '">' + stateText + '</span>' +
+          (p.live ? '<span class="filter-live">LIVE</span>' : '') +
+          (p.reason ? '<small class="filter-reason" title="' + esc(p.reason) + '">' + esc(p.reason) + '</small>' : '') +
+        '</span></label>';
+    });
+    list.innerHTML = html || '<div class="empty">没有扫描到插件</div>';
+    Array.prototype.forEach.call(list.querySelectorAll('input[data-filter-id]'), function (cb) {
+      cb.onchange = function () { toggleFilterPlugin(cb.getAttribute('data-filter-id'), cb.checked); };
+    });
+  }
+
+  function toggleFilterPlugin(id, checked) {
+    var rule = skipRuleMap()[id];
+    if (rule && rule.locked) {
+      toast('该插件由内置/远程规则强制跳过，不能修改', 4200);
+      renderFilter();
+      return;
+    }
+    var list = (S.control.skipPlugins || []).slice();
+    var idx = list.indexOf(id);
+    if (checked) { if (idx >= 0) list.splice(idx, 1); }
+    else if (idx < 0) list.push(id);
+    saveControl({ skipPlugins: list });
+    S.control.skipPlugins = list;
+    toast(checked
+      ? ('已恢复汉化：' + id + '；重开面板后生效')
+      : ('已加入不汉化名单：' + id + '，正在删除 .debug…'), 4200);
+    renderFilter();
+    setTimeout(refreshAgent, 1200);
+    setTimeout(refreshAgent, 3600);
+  }
+
+  function requestRulesRefresh() {
+    var token = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+    S.rulesRefreshToken = token;
+    S.rulesRefreshAt = Date.now();
+    S.rulesFetchedAtSeen = (S.agent && S.agent.skipRules && S.agent.skipRules.fetchedAt) || '';
+    saveControl({ rulesRefreshToken: token, rulesRefreshRequestedAt: Date.now() });
+    toast('已请求同步远程过滤规则…', 3000);
+    setTimeout(refreshAgent, 900);
+  }
+
+  function clearRulesRefreshToken() {
+    S.rulesRefreshToken = '';
+    var c = readJson(CONTROL, {});
+    if (c.rulesRefreshToken || c.rulesRefreshRequestedAt) {
+      delete c.rulesRefreshToken;
+      delete c.rulesRefreshRequestedAt;
+      writeJson(CONTROL, c);
+    }
+  }
+
+  function setAllFilter(checked) {
+    var cat = filterCatalog();
+    var list = [];
+    if (!checked) {
+      cat.forEach(function (p) { if (!p.locked) list.push(p.bundleId); });
+    }
+    saveControl({ skipPlugins: list });
+    S.control.skipPlugins = list;
+    renderFilter();
+    toast(checked ? '已取消全部手动跳过（内置/远程规则仍生效）' : ('已将 ' + list.length + ' 个插件加入不汉化名单'), 4200);
+    setTimeout(refreshAgent, 1200);
+    setTimeout(refreshAgent, 3600);
   }
 
   function renderHost() {
@@ -1679,6 +1879,20 @@
     renderCompactStatus();
     updateTranslationUI();
     updateTranslateOverlay();
+    if (S.rulesRefreshToken) {
+      var rules = (S.agent && S.agent.skipRules) || {};
+      var fetchedAt = rules.fetchedAt || '';
+      if (fetchedAt && fetchedAt !== S.rulesFetchedAtSeen) {
+        toast('过滤规则已同步：当前 ' + ((rules.entries || []).length) + ' 个插件在不汉化名单', 5200);
+        clearRulesRefreshToken();
+        renderFilter();
+      } else if (S.rulesRefreshAt && Date.now() - S.rulesRefreshAt > 20000) {
+        toast('规则同步超时：请检查网络后重试', 5200);
+        clearRulesRefreshToken();
+      }
+    }
+    updateFilterBadge();
+    if (filterDialogOpen()) renderFilter();
     if (S.view === 'settings') renderSettings();
   }
 
@@ -1819,6 +2033,17 @@
       S.pluginSearch = this.value;
       renderPlugins();
     };
+    if ($('btnFilterAll')) $('btnFilterAll').onclick = function () { setAllFilter(true); };
+    if ($('btnFilterNone')) $('btnFilterNone').onclick = function () { setAllFilter(false); };
+    if ($('btnRulesRefresh')) $('btnRulesRefresh').onclick = requestRulesRefresh;
+    if ($('btnFilterPanel')) $('btnFilterPanel').onclick = openFilterDialog;
+    if ($('btnCloseFilter')) $('btnCloseFilter').onclick = closeFilterDialog;
+    if ($('filterDialog')) {
+      $('filterDialog').addEventListener('close', function () { updateFilterBadge(); });
+      $('filterDialog').addEventListener('click', function (e) {
+        if (e.target === this) closeFilterDialog();
+      });
+    }
     $('dictSearch').oninput = function () {
       flushLineView();
       S.search = this.value;

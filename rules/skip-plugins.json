@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "updatedAt": "2026-11-30",
+  "skip": [
+    {
+      "bundleId": "com.loyoi.xuanruyi",
+      "reason": "玄如意启动时会检测自身目录下的 .debug，检测到就主动退出；不能写入调试端口。"
+    }
+  ]
+}
